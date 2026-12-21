@@ -1,0 +1,86 @@
+name: Hybrid query schema tests
+
+on:
+  push:
+    branches: [ci/hybrid-output-schema]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.repository == 'XiaoyuanWang111/lancedb' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_CI_DEBUG: 0
+      CARGO_PROFILE_CI_STRIP: debuginfo
+      UV_PYTHON: '3.12'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: lancedb/lancedb
+          ref: 10d0848da671237eed75f3bd162e04eced8df5b5
+          path: source
+          persist-credentials: false
+      - name: Check the source and save the unmodified Python package
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/control"
+          cp -a python/python/lancedb "$RUNNER_TEMP/control/"
+          git apply --index ../hybrid.patch
+          git diff --cached --check
+          test "$(git write-tree)" = e50ed956160c3264a10ff500a1b4007e5657cb1c
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/python" -m pip install uv==0.11.24
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - uses: ./source/.github/actions/setup-protoc
+      - name: Build the native extension from the pinned source
+        working-directory: source/python
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-install-project --extra tests --extra dev
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          uv run --no-sync maturin develop --locked --profile ci --skip-install \
+            --no-default-features --features stable-abi,remote
+          if [[ ! -s python/lancedb/_lancedb.abi3.so ]]; then
+            cp "$CARGO_TARGET_DIR/ci/lib_lancedb.so" python/lancedb/_lancedb.abi3.so
+          fi
+          cp python/lancedb/_lancedb.abi3.so "$RUNNER_TEMP/control/lancedb/"
+          sha256sum python/lancedb/_lancedb.abi3.so "$RUNNER_TEMP/control/lancedb/_lancedb.abi3.so"
+      - name: Reproduce the missing method on the unmodified package
+        working-directory: source/python
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/control"
+          uv run --no-sync python -c 'import lancedb, os, pathlib; assert pathlib.Path(lancedb.__file__).resolve().is_relative_to(os.environ["PYTHONPATH"])'
+          status=0
+          uv run --no-sync python -m pytest -x -q --tb=short \
+            python/tests/test_hybrid_query.py::test_hybrid_query_output_schema_matches_to_arrow \
+            > "$RUNNER_TEMP/control.log" 2>&1 || status=$?
+          tail -n 30 "$RUNNER_TEMP/control.log"
+          test "$status" = 1
+          grep -q "LanceHybridQueryBuilder' object has no attribute 'output_schema'" "$RUNNER_TEMP/control.log"
+          if grep -q '^ERROR ' "$RUNNER_TEMP/control.log"; then exit 1; fi
+      - name: Test planning, execution, cancellation and reranking
+        working-directory: source/python
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/python"
+          uv run --no-sync python -c 'import lancedb, os, pathlib; assert pathlib.Path(lancedb.__file__).resolve().is_relative_to(os.environ["PYTHONPATH"])'
+          uv run --no-sync python -m pytest -q --tb=short -rs \
+            python/tests/test_hybrid_query.py \
+            python/tests/test_linear_combination_payload.py \
+            python/tests/test_chained_local_rerankers.py \
+            python/tests/test_query.py::test_async_fts_and_vector_queries_validate_reranker_result \
+            python/tests/test_remote_db.py::test_remote_hybrid_output_schema_matches_to_arrow \
+            python/tests/test_remote_db.py::test_async_hybrid_zero_limit_sends_no_query \
+            python/tests/test_remote_db.py::test_query_rerank_offset_fetches_skipped_rows \
+            python/tests/test_remote_db.py::test_query_rerank_offset_fetches_only_independent_pages

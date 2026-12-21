@@ -1,0 +1,561 @@
+diff --git a/python/python/lancedb/query.py b/python/python/lancedb/query.py
+index cab3c88e8de267d5b64981540c2f8cd4386545b7..43c56d4785ef2f0d653c0403a6b7f28d24558e6a 100644
+--- a/python/python/lancedb/query.py
++++ b/python/python/lancedb/query.py
+@@ -5940,6 +5940,25 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+     def to_query_object(self) -> Query:
+         raise NotImplementedError("to_query_object not yet supported on a hybrid query")
+ 
++    def output_schema(self) -> pa.Schema:
++        """
++        Return the output schema for the query
++
++        This does not execute the query on an Embedded table; on LanceDB Enterprise,
++        each of the two searches sends its query to find its schema. Their
++        schemas go through the same fusion and row id handling that `to_arrow`
++        applies to their results. Columns that a custom reranker adds in
++        `rerank_hybrid` are not included.
++        """
++        if self._has_pagination():
++            raise PaginationUnsupportedError(
++                "output_schema() does not support cursor pagination"
++            )
++        table, _ = self._collect_hybrid_arrow(
++            timeout=None, blob_mode="lazy", schema_only=True
++        )
++        return table.schema
++
+     def to_arrow(
+         self,
+         *,
+@@ -5968,9 +5987,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+         timeout: Optional[timedelta],
+         blob_mode: BlobMode,
+         schema: Optional[pa.Schema] = None,
++        schema_only: bool = False,
+     ) -> tuple[pa.Table, Optional[pa.Schema]]:
+         builder, results, blob_sources, schema = self._execute_hybrid_page(
+-            timeout=timeout, blob_mode=blob_mode, schema=schema
++            timeout=timeout, blob_mode=blob_mode, schema=schema, schema_only=schema_only
+         )
+         table = builder._finish_hybrid_results(
+             results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
+@@ -6044,6 +6064,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+         blob_mode: BlobMode,
+         schema: Optional[pa.Schema] = None,
+         for_batches: bool = False,
++        schema_only: bool = False,
+     ) -> tuple[LanceHybridQueryBuilder, pa.Table, dict[str, str], Optional[pa.Schema]]:
+         validate_blob_mode(blob_mode)
+         exec_cache: dict[str, Any] = {}
+@@ -6060,7 +6081,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+                 )
+                 try:
+                     results = pinned._run_hybrid(
+-                        timeout=timeout, schema=pinned_schema, late_materialize=True
++                        timeout=timeout,
++                        schema=pinned_schema,
++                        late_materialize=True,
++                        schema_only=schema_only,
+                     )
+                 except Exception as error:
+                     if not _wal_hybrid._is_wal_row_id_refusal(error):
+@@ -6074,7 +6098,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+             else:
+                 builder = self
+                 sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
+-            results = builder._rank_hybrid(timeout=timeout, schema=schema)
++            results = builder._rank_hybrid(
++                timeout=timeout, schema=schema, schema_only=schema_only
++            )
+             return builder, results, sources, schema
+         finally:
+             self._hybrid_exec_cache = prev_cache
+@@ -6084,12 +6110,19 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+                 builder._hybrid_exec_cache = None
+ 
+     def _rank_hybrid(
+-        self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
++        self,
++        *,
++        timeout: Optional[timedelta],
++        schema: Optional[pa.Schema],
++        schema_only: bool = False,
+     ) -> pa.Table:
+         # WAL-PK-FUSION: without the fallback, call _run_hybrid directly.
+         return _wal_hybrid.with_pk_fallback(
+             lambda force_pk_fusion: self._run_hybrid(
+-                timeout=timeout, schema=schema, force_pk_fusion=force_pk_fusion
++                timeout=timeout,
++                schema=schema,
++                schema_only=schema_only,
++                force_pk_fusion=force_pk_fusion,
+             ),
+             self._table,
+             fused=lambda: self._pk_fusion is not None,
+@@ -6143,6 +6176,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+         timeout: Optional[timedelta] = None,
+         schema: Optional[pa.Schema],
+         late_materialize: bool = False,
++        schema_only: bool = False,
+         force_pk_fusion: bool = False,
+     ) -> pa.Table:
+         late_materialize, batched_vector_query = self._prepare_hybrid_legs(
+@@ -6157,7 +6191,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
+             fts_query.with_row_id(True)
+             vector_query.with_row_id(True)
+         start = monotonic() if late_materialize and timeout is not None else None
+-        if (
++        if schema_only:
++            # Fuse empty legs that carry the planned leg schemas.
++            fts_results = fts_query.output_schema().empty_table()
++            vector_results = vector_query.output_schema().empty_table()
++        elif (
+             isinstance(self._where, str)
+             and _uses_sql_subquery_filter(self._where)
+             and not _is_remote_query_table(self._table)
+@@ -9869,7 +9907,11 @@ async def _execute_hybrid_leg_arrow(
+     leg: AsyncQueryBase,
+     timeout: Optional[timedelta],
+     schema: Optional[pa.Schema],
++    *,
++    schema_only: bool = False,
+ ) -> pa.Table:
++    if schema_only:
++        return (await leg.output_schema()).empty_table()
+     if leg._uses_builtin_to_arrow():
+         return await leg._to_arrow_prepared(timeout=timeout, schema=schema)
+     return await leg.to_arrow(timeout=timeout)
+@@ -9893,10 +9935,14 @@ async def _execute_hybrid_legs(
+     vector: AsyncVectorQuery,
+     timeout: Optional[timedelta],
+     schema: Optional[pa.Schema],
++    *,
++    schema_only: bool = False,
+ ) -> tuple[pa.Table, pa.Table]:
+-    fts_task = asyncio.create_task(_execute_hybrid_leg_arrow(fts, timeout, schema))
++    fts_task = asyncio.create_task(
++        _execute_hybrid_leg_arrow(fts, timeout, schema, schema_only=schema_only)
++    )
+     vector_task = asyncio.create_task(
+-        _execute_hybrid_leg_arrow(vector, timeout, schema)
++        _execute_hybrid_leg_arrow(vector, timeout, schema, schema_only=schema_only)
+     )
+     try:
+         fts_results, vector_results = await asyncio.gather(fts_task, vector_task)
+@@ -10036,6 +10082,24 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+                 "k must be positive: a hybrid query needs limit(1) or more"
+             )
+ 
++    async def output_schema(self) -> pa.Schema:
++        """
++        Return the output schema for the query
++
++        This does not execute the query on an Embedded table; on LanceDB Enterprise,
++        each of the two searches sends its query to find its schema. Their
++        schemas go through the same fusion and row id handling that `to_arrow`
++        applies to their results. Columns that a custom reranker adds in
++        `rerank_hybrid` are not included.
++        """
++        if self._has_pagination():
++            raise PaginationUnsupportedError(
++                "output_schema() does not support cursor pagination"
++            )
++        reader = await self._execute_batches(schema_only=True)
++        table = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
++        return self._finalize_blob_query_table(table).schema
++
+     async def _blob_output_schema(self) -> pa.Schema:
+         # Schema discovery calls output_schema() on the vector leg, which
+         # on a remote table sends the query itself, so an explicit zero
+@@ -10167,6 +10231,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+         blob_sources: Optional[dict[str, str]] = None,
+         schema: Optional[pa.Schema] = None,
+         prepare_blob_row_id: bool = True,
++        schema_only: bool = False,
+     ) -> AsyncRecordBatchReader:
+         del prepare_blob_row_id
+         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
+@@ -10176,6 +10241,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+                 timeout=timeout,
+                 blob_sources=blob_sources,
+                 schema=schema,
++                schema_only=schema_only,
+                 force_pk_fusion=force_pk_fusion,
+             ),
+             self._table,
+@@ -10190,6 +10256,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+         timeout: Optional[timedelta] = None,
+         blob_sources: Optional[dict[str, str]] = None,
+         schema: Optional[pa.Schema] = None,
++        schema_only: bool = False,
+         force_pk_fusion: bool = False,
+     ) -> AsyncRecordBatchReader:
+         (
+@@ -10232,13 +10299,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
+         fts_query._blob_row_id_prepared = True
+         vec_query._blob_row_id_prepared = True
+ 
+-        if fts_query._inner._has_sql_subquery_filter():
++        if not schema_only and fts_query._inner._has_sql_subquery_filter():
+             fts_results, vector_results = await _execute_hybrid_subquery_legs(
+                 fts_query, vec_query, timeout, schema=schema
+             )
+         else:
+             fts_results, vector_results = await _execute_hybrid_legs(
+-                fts_query, vec_query, timeout, schema
++                fts_query, vec_query, timeout, schema, schema_only=schema_only
+             )
+         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
+             vector_results, fts_results = self._pk_fusion.stamp(
+diff --git a/python/python/lancedb/rerankers/linear_combination.py b/python/python/lancedb/rerankers/linear_combination.py
+index 4c85390007346749ae695a4fae05f8798c20bf73..7fd57611adf4e8353497a0662e4a50edb2bda449 100644
+--- a/python/python/lancedb/rerankers/linear_combination.py
++++ b/python/python/lancedb/rerankers/linear_combination.py
+@@ -139,6 +139,23 @@ class LinearCombinationReranker(Reranker):
+             pa.nulls(len(table), type=pa.float32()),
+         )
+ 
++    @staticmethod
++    def _in_merged_order(
++        table: pa.Table, vector_results: pa.Table, fts_results: pa.Table
++    ) -> pa.Table:
++        # Order the columns as a merge of both sides does (vector columns, then
++        # FTS-only columns), so the schema does not depend on which side has
++        # hits. Select by index: chained rerankers can repeat a column name.
++        names = dict.fromkeys(vector_results.column_names + fts_results.column_names)
++        position = {name: index for index, name in enumerate(names)}
++        columns = table.column_names
++        return table.select(
++            sorted(
++                range(len(columns)),
++                key=lambda index: position.get(columns[index], len(position)),
++            )
++        )
++
+     def merge_results(
+         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
+     ):
+@@ -148,8 +165,12 @@ class LinearCombinationReranker(Reranker):
+         if len(vector_results) == 0:
+             fts_results = self._dedup_single_side(fts_results)
+             missing_vector_score = self._invert_score(fill)
++            results = fts_results
++            if self.score == "all":
++                results = self._set_missing_score_column(results, "_distance")
++                results = self._in_merged_order(results, vector_results, fts_results)
+             results = self._set_relevance_scores(
+-                fts_results,
++                results,
+                 pa.array(
+                     [
+                         None
+@@ -163,8 +184,6 @@ class LinearCombinationReranker(Reranker):
+             results = self._sort_by_relevance_score(results)
+             if self.score == "relevance":
+                 results = self._keep_relevance_score(results)
+-            elif self.score == "all":
+-                results = self._set_missing_score_column(results, "_distance")
+             return results
+ 
+         if len(fts_results) == 0:
+@@ -172,9 +191,13 @@ class LinearCombinationReranker(Reranker):
+                 vector_results,
+                 by_query_index=self._has_batch_query_index(vector_results, fts_results),
+             )
++            results = vector_results
++            if self.score == "all":
++                results = self._set_missing_score_column(results, "_score")
++                results = self._in_merged_order(results, vector_results, fts_results)
+             # invert the distance to relevance score
+             results = self._set_relevance_scores(
+-                vector_results,
++                results,
+                 pa.array(
+                     [
+                         None
+@@ -190,8 +213,6 @@ class LinearCombinationReranker(Reranker):
+             results = self._sort_by_relevance_score(results)
+             if self.score == "relevance":
+                 results = self._keep_relevance_score(results)
+-            elif self.score == "all":
+-                results = self._set_missing_score_column(results, "_score")
+             return results
+ 
+         # A null ID would merge unrelated hits under the same None key.
+diff --git a/python/python/tests/test_hybrid_query.py b/python/python/tests/test_hybrid_query.py
+index 43d5bdc2ef69fed4efbc81e13eb247334ce0434c..daf4cbc25a9b16b2a5e5e963d1bc7f960c03121c 100644
+--- a/python/python/tests/test_hybrid_query.py
++++ b/python/python/tests/test_hybrid_query.py
+@@ -21,6 +21,7 @@ from lancedb.query import (
+ from lancedb.embeddings import get_registry
+ from lancedb.embeddings.base import TextEmbeddingFunction
+ from lancedb.embeddings.registry import EmbeddingFunctionConfig
++from lancedb.exceptions import PaginationUnsupportedError
+ from lancedb.rerankers import LinearCombinationReranker, MRRReranker
+ from lancedb.rerankers.base import Reranker
+ from lancedb.rerankers.rrf import RRFReranker
+@@ -326,6 +327,84 @@ async def test_async_hybrid_rerank_return_score_all_omits_unrequested_rowid(
+     assert "_relevance_score" in requested.column_names
+ 
+ 
++# The RRF rerankers take the late materialization path on Embedded tables;
++# LinearCombinationReranker takes the eager one.
++_OUTPUT_SCHEMA_RERANKERS = [
++    pytest.param(None, id="default"),
++    pytest.param(RRFReranker(return_score="all"), id="rrf-all"),
++    pytest.param(LinearCombinationReranker(), id="linear"),
++]
++_OUTPUT_SCHEMA_OPTIONS = ["plain", "row-id", "select", "empty"]
++
++
++@pytest.mark.parametrize("reranker", _OUTPUT_SCHEMA_RERANKERS)
++@pytest.mark.parametrize("option", _OUTPUT_SCHEMA_OPTIONS)
++def test_hybrid_query_output_schema_matches_to_arrow(
++    sync_table: Table, reranker, option
++):
++    def hybrid():
++        query = sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
++        if reranker is not None:
++            query = query.rerank(reranker)
++        if option == "row-id":
++            query = query.with_row_id(True)
++        elif option == "select":
++            query = query.select(["text"])
++        elif option == "empty":
++            query = query.where("text = 'missing'")
++        return query.limit(2)
++
++    expected = hybrid().to_arrow().schema
++    # output_schema() plans the two searches without running them.
++    with mock.patch.object(
++        LanceQueryBuilder, "_to_arrow_in_mode", side_effect=AssertionError
++    ):
++        schema = hybrid().output_schema()
++    assert schema.equals(expected, check_metadata=True)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reranker", _OUTPUT_SCHEMA_RERANKERS)
++@pytest.mark.parametrize("option", _OUTPUT_SCHEMA_OPTIONS)
++async def test_async_hybrid_query_output_schema_matches_to_arrow(
++    table: AsyncTable, reranker, option
++):
++    def hybrid():
++        query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
++        if reranker is not None:
++            query = query.rerank(reranker)
++        if option == "row-id":
++            query = query.with_row_id()
++        elif option == "select":
++            query = query.select(["text"])
++        elif option == "empty":
++            query = query.where("text = 'missing'")
++        return query.limit(2)
++
++    expected = (await hybrid().to_arrow()).schema
++    # output_schema() plans the two searches without running them.
++    with mock.patch.object(AsyncFTSQuery, "to_arrow", side_effect=AssertionError):
++        with mock.patch.object(
++            AsyncVectorQuery, "to_arrow", side_effect=AssertionError
++        ):
++            schema = await hybrid().output_schema()
++    assert schema.equals(expected, check_metadata=True)
++
++
++@pytest.mark.asyncio
++async def test_hybrid_query_output_schema_rejects_pagination(
++    sync_table: Table, table: AsyncTable
++):
++    # Hybrid queries do not support cursor pagination, so there is no
++    # paginated result whose schema could be reported.
++    query = sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
++    with pytest.raises(PaginationUnsupportedError):
++        query.paginate(2).output_schema()
++    async_query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
++    with pytest.raises(PaginationUnsupportedError):
++        await async_query.paginate(2).output_schema()
++
++
+ def test_hybrid_fragment_constraints_fail_loud(sync_table: Table):
+     query = (
+         sync_table.search("dog", query_type="hybrid")
+@@ -1279,14 +1358,15 @@ def test_hybrid_batch_restores_distances_per_query(mem_db, normalize, container)
+         vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
+ 
+     # With no text matches the reranker keeps both hits for each document.
+-    hits = (
++    query = (
+         table.search(query_type="hybrid")
+         .vector(vectors)
+         .text("banana")
+         .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
+         .limit(4)
+-        .to_list()
+     )
++    hits = query.to_list()
++    assert query.output_schema().equals(query.to_arrow().schema, check_metadata=True)
+ 
+     assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
+         (0, "apple"): 25.0,
+@@ -1318,13 +1398,15 @@ async def test_async_hybrid_batch_restores_distances_per_query(normalize, contai
+     elif container == "arrow":
+         vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
+ 
+-    hits = await (
++    query = (
+         table.vector_search(vectors)
+         .nearest_to_text("banana")
+         .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
+         .limit(4)
+-        .to_list()
+     )
++    hits = await query.to_list()
++    schema = (await query.to_arrow()).schema
++    assert (await query.output_schema()).equals(schema, check_metadata=True)
+ 
+     assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
+         (0, "apple"): 25.0,
+@@ -2337,7 +2419,8 @@ async def test_async_hybrid_query_custom_reranker_keeps_candidate_budget(
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_hybrid_failure_drains_other_leg(table: AsyncTable, monkeypatch):
++@pytest.mark.parametrize("method", ["to_arrow", "output_schema"])
++async def test_hybrid_failure_drains_other_leg(table: AsyncTable, monkeypatch, method):
+     started = asyncio.Event()
+     release = asyncio.Event()
+     cleaned_up = asyncio.Event()
+@@ -2355,12 +2438,12 @@ async def test_hybrid_failure_drains_other_leg(table: AsyncTable, monkeypatch):
+         await started.wait()
+         raise ValueError("FTS failed")
+ 
+-    monkeypatch.setattr(AsyncVectorQuery, "to_arrow", vector)
+-    monkeypatch.setattr(AsyncFTSQuery, "to_arrow", fts)
++    monkeypatch.setattr(AsyncVectorQuery, method, vector)
++    monkeypatch.setattr(AsyncFTSQuery, method, fts)
+     query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+     try:
+         with pytest.raises(ValueError, match="FTS failed"):
+-            await asyncio.wait_for(query.to_arrow(), timeout=5)
++            await asyncio.wait_for(getattr(query, method)(), timeout=5)
+         assert cleaned_up.is_set()
+     finally:
+         release.set()
+diff --git a/python/python/tests/test_linear_combination_payload.py b/python/python/tests/test_linear_combination_payload.py
+index daacb5a0f3cf8f583605f5d61526fc511f4c28ee..5c735c8d5c4543f4dc2db1a591bed05a7a9ac3f9 100644
+--- a/python/python/tests/test_linear_combination_payload.py
++++ b/python/python/tests/test_linear_combination_payload.py
+@@ -189,6 +189,40 @@ def test_linear_combination_single_sided_dedups_and_replaces_opposite_score(
+         assert fts_only.column_names == ["_rowid", "payload", "_relevance_score"]
+ 
+ 
++def test_linear_combination_all_keeps_column_order_when_one_side_is_empty():
++    # A merge of both sides puts the vector columns first, then the FTS-only
++    # ones; results with only one side keep that order, so the schema does not
++    # depend on which side had hits.
++    vector_results = pa.table(
++        {
++            "payload": ["a", "b"],
++            "_distance": pa.array([0.0, 0.25], pa.float32()),
++            "_rowid": pa.array([0, 1], pa.uint64()),
++        }
++    )
++    fts_results = pa.table(
++        {
++            "payload": ["b", "c"],
++            "_score": pa.array([1.0, 0.25], pa.float32()),
++            "_rowid": pa.array([1, 2], pa.uint64()),
++        }
++    )
++    reranker = LinearCombinationReranker(return_score="all")
++
++    both = reranker.rerank_hybrid("query", vector_results, fts_results)
++    assert both.column_names == [
++        "payload",
++        "_distance",
++        "_rowid",
++        "_score",
++        "_relevance_score",
++    ]
++    vector_only = reranker.rerank_hybrid("query", vector_results, fts_results[:0])
++    assert vector_only.schema.equals(both.schema)
++    fts_only = reranker.rerank_hybrid("query", vector_results[:0], fts_results)
++    assert fts_only.schema.equals(both.schema)
++
++
+ @pytest.mark.parametrize("return_score", ["relevance", "all"])
+ def test_linear_combination_single_sided_rejects_null_rowid(return_score):
+     reranker = LinearCombinationReranker(return_score=return_score)
+diff --git a/python/python/tests/test_remote_db.py b/python/python/tests/test_remote_db.py
+index 5aadf9a9da14fe5e060e3a70b3dd021208dbc495..cda5561d179b3083492797b1456fbbd8da5314df 100644
+--- a/python/python/tests/test_remote_db.py
++++ b/python/python/tests/test_remote_db.py
+@@ -6187,6 +6187,8 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
+         )
+         with pytest.raises(ValueError, match="k must be positive"):
+             await query.to_arrow()
++        with pytest.raises(ValueError, match="k must be positive"):
++            await query.output_schema()
+         with pytest.raises(ValueError, match="k must be positive") as excinfo:
+             await query.explain_plan()
+         assert str(excinfo.value) == (
+@@ -11087,6 +11089,58 @@ def test_expression_zero_head_bounds_enterprise_query(use_scanner):
+     )
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
++@pytest.mark.parametrize("with_row_id", [False, True], ids=["default", "row-id"])
++async def test_remote_hybrid_output_schema_matches_to_arrow(sync_api, with_row_id):
++    snapshot = "v1:" + "0" * 64
++    legs = []
++    base_handler = query_test_handler(lambda body: None)
++
++    def handler(request):
++        if request.path != "/v1/table/test/query/":
++            return base_handler(request)
++        body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
++        score = "_distance" if body.get("vector") else "_score"
++        legs.append(score)
++        data = pa.table({"text": ["a"], score: pa.array([0.5], pa.float32())})
++        if body.get("with_row_id"):
++            data = data.append_column("_rowid", pa.array([1], pa.uint64()))
++        request.send_response(200)
++        request.send_header("Content-Type", "application/vnd.apache.arrow.file")
++        request.send_header("x-lancedb-version", "7")
++        request.send_header("x-lancedb-query-version", "7")
++        request.send_header("x-lancedb-query-snapshot", snapshot)
++        request.end_headers()
++        with pa.ipc.new_file(request.wfile, schema=data.schema) as writer:
++            writer.write_table(data)
++
++    if sync_api:
++        with mock_lancedb_connection(handler) as db:
++            table = db.open_table("test")
++            query = table.search(query_type="hybrid").vector([1, 2, 3]).text("a")
++            query = query.with_row_id(with_row_id).limit(2)
++            expected = query.to_arrow().schema
++            legs.clear()
++            schema = query.output_schema()
++    else:
++        async with mock_lancedb_connection_async(handler) as db:
++            table = await db.open_table("test")
++            query = table.query().nearest_to([1, 2, 3]).nearest_to_text("a").limit(2)
++            if with_row_id:
++                query = query.with_row_id()
++            expected = (await query.to_arrow()).schema
++            legs.clear()
++            schema = await query.output_schema()
++
++    # Each search sends its own request; the reranker fuses their schemas.
++    assert sorted(legs) == ["_distance", "_score"]
++    assert schema.equals(expected, check_metadata=True)
++    assert ("_rowid" in schema.names) == with_row_id
++    assert schema.names[-1] == "_relevance_score"
++    assert schema.metadata[b"lancedb:query_snapshot"] == snapshot.encode()
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+ async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api):
