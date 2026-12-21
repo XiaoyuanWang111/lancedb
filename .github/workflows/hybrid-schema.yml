@@ -48,8 +48,9 @@ jobs:
           set -euo pipefail
           uv sync --frozen --no-install-project --extra tests --extra dev
           export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
-          uv run --no-sync maturin develop --locked --profile ci --skip-install \
-            --no-default-features --features stable-abi,remote
+          # Default features, as upstream's Linux CI builds them: python/src/otel.rs uses
+          # lancedb::metrics_otel, which only the default-python feature enables.
+          uv run --no-sync maturin develop --locked --profile ci --skip-install
           if [[ ! -s python/lancedb/_lancedb.abi3.so ]]; then
             cp "$CARGO_TARGET_DIR/ci/lib_lancedb.so" python/lancedb/_lancedb.abi3.so
           fi
